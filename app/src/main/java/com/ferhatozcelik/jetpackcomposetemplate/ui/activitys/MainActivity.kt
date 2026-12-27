@@ -1149,7 +1149,6 @@ fun callGeminiAutoGrade(apiKey: String, model: String, bitmap: Bitmap): Pair<AiG
         ) to null
     } catch (e: Exception) { null to "Parse error" }
 }
-
 fun postToGemini(apiKey: String, model: String, prompt: String, base64Jpeg: String, expectImage: Boolean): ApiResponse {
     return try {
         val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
@@ -1169,4 +1168,181 @@ fun postToGemini(apiKey: String, model: String, prompt: String, base64Jpeg: Stri
         if (expectImage) payload.put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("TEXT").put("IMAGE")))
         conn.outputStream.use { it.write(payload.toString().toByteArray()) }
         val code = conn.responseCode
-        val stream = if (code in 200..299
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+        if (code !in 200..299) {
+            val msg = try { JSONObject(body).getJSONObject("error").getString("message") } catch (_: Exception) { body.take(90) }
+            return ApiResponse(null, null, "HTTP $code ($model): $msg", code)
+        }
+        val parts = JSONObject(body).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+        var outText: String? = null; var outImage: ByteArray? = null
+        for (i in 0 until parts.length()) {
+            val p = parts.getJSONObject(i)
+            if (p.has("text")) outText = p.getString("text")
+            val inline = p.optJSONObject("inlineData") ?: p.optJSONObject("inline_data")
+            if (inline != null && inline.has("data")) outImage = Base64.decode(inline.getString("data"), Base64.DEFAULT)
+        }
+        ApiResponse(outText, outImage, if (expectImage && outImage == null) "No image returned" else null, code)
+    } catch (e: Exception) {
+        ApiResponse(null, null, "Network timeout", 0)
+    }
+}
+
+// iPhone-Style Filmic S-Curve (protects bright skies, lifts shadows) + Edge-Preserving Deep Fusion Clarity
+fun applyIphoneToneAndClarity(src: Bitmap, shadowLift: Float, sharpenAmount: Float): Bitmap {
+    val w = src.width; val h = src.height; val pixels = IntArray(w * h); val out = IntArray(w * h)
+    src.getPixels(pixels, 0, w, 0, 0, w, h)
+
+    val lut = IntArray(256) { i ->
+        val x = i / 255f
+        val lifted = (x + (shadowLift / 255f) * (1f - x).pow(2.4f)).coerceIn(0f, 1f)
+        val sCurve = lifted * lifted * (3f - 2f * lifted)
+        val blended = lifted * 0.72f + sCurve * 0.28f
+        (blended * 255f).roundToInt().coerceIn(0, 255)
+    }
+
+    for (i in pixels.indices) {
+        val c = pixels[i]
+        pixels[i] = (0xFF shl 24) or (lut[(c shr 16) and 0xFF] shl 16) or (lut[(c shr 8) and 0xFF] shl 8) or lut[c and 0xFF]
+    }
+    System.arraycopy(pixels, 0, out, 0, pixels.size)
+
+    for (y in 1 until h - 1) {
+        val row = y * w
+        for (x in 1 until w - 1) {
+            val idx = row + x
+            val c = pixels[idx]; val t = pixels[idx - w]; val b = pixels[idx + w]; val l = pixels[idx - 1]; val r = pixels[idx + 1]
+            val cr = (c shr 16) and 0xFF; val cg = (c shr 8) and 0xFF; val cb = c and 0xFF
+            val avgR = (((t shr 16) and 0xFF) + ((b shr 16) and 0xFF) + ((l shr 16) and 0xFF) + ((r shr 16) and 0xFF)) shr 2
+            val avgG = (((t shr 8) and 0xFF) + ((b shr 8) and 0xFF) + ((l shr 8) and 0xFF) + ((r shr 8) and 0xFF)) shr 2
+            val avgB = ((t and 0xFF) + (b and 0xFF) + (l and 0xFF) + (r and 0xFF)) shr 2
+            val dr = cr - avgR; val dg = cg - avgG; val db = cb - avgB
+            val nr = if (abs(dr) > 5) (cr + dr * sharpenAmount).roundToInt().coerceIn(0, 255) else cr
+            val ng = if (abs(dg) > 5) (cg + dg * sharpenAmount).roundToInt().coerceIn(0, 255) else cg
+            val nb = if (abs(db) > 5) (cb + db * sharpenAmount).roundToInt().coerceIn(0, 255) else cb
+            out[idx] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+        }
+    }
+    return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setPixels(out, 0, w, 0, 0, w, h) }
+}
+
+fun applyPortraitBokeh(src: Bitmap): Bitmap {
+    val w = src.width; val h = src.height
+    val tiny = Bitmap.createScaledBitmap(src, (w / 14).coerceAtLeast(16), (h / 14).coerceAtLeast(16), true)
+    val blurred = Bitmap.createScaledBitmap(tiny, w, h, true); tiny.recycle()
+    val sharpLayer = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val sharpCanvas = AndroidCanvas(sharpLayer)
+    sharpCanvas.drawBitmap(src, 0f, 0f, null)
+    val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        shader = RadialGradient(w / 2f, h * 0.45f, minOf(w, h) * 0.58f, intArrayOf(AndroidColor.BLACK, AndroidColor.BLACK, AndroidColor.TRANSPARENT), floatArrayOf(0f, 0.52f, 1f), Shader.TileMode.CLAMP)
+    }
+    sharpCanvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), maskPaint)
+    val out = blurred.copy(Bitmap.Config.ARGB_8888, true)
+    AndroidCanvas(out).drawBitmap(sharpLayer, 0f, 0f, null)
+    blurred.recycle(); sharpLayer.recycle()
+    return out
+}
+
+fun fallbackLocalAimbot(bitmap: Bitmap): AimbotResult {
+    val small = Bitmap.createScaledBitmap(bitmap, 48, 64, true)
+    val w = small.width; val h = small.height; val px = IntArray(w * h); small.getPixels(px, 0, w, 0, 0, w, h)
+    var bestScore = -1f; var bestX = w / 2; var bestY = h / 2
+    for (gy in 1..6) for (gx in 1..4) {
+        var score = 0f
+        for (y in gy * 8 until (gy + 1) * 8 - 1) for (x in gx * 8 until (gx + 1) * 8 - 1) {
+            val p = px[y * w + x]; val pr = px[y * w + x + 1]; val pd = px[(y + 1) * w + x]
+            val l = ((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)
+            val lr = ((pr shr 16) and 0xFF) + ((pr shr 8) and 0xFF) + (pr and 0xFF)
+            val ld = ((pd shr 16) and 0xFF) + ((pd shr 8) and 0xFF) + (pd and 0xFF)
+            score += abs(l - lr) + abs(l - ld)
+        }
+        if (score > bestScore) { bestScore = score; bestX = gx * 8 + 4; bestY = gy * 8 + 4 }
+    }
+    small.recycle()
+    return AimbotResult((bestX.toFloat() / w).coerceIn(0.2f, 0.8f), (bestY.toFloat() / h).coerceIn(0.2f, 0.8f), 0.44f, 0.44f, "key subject", "steady shot, tap shutter", 1.5f)
+}
+
+fun decodeOrientedBitmap(file: File): Bitmap? {
+    val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+    val exif = ExifInterface(file.absolutePath)
+    val rot = when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> 90f; ExifInterface.ORIENTATION_ROTATE_180 -> 180f; ExifInterface.ORIENTATION_ROTATE_270 -> 270f; else -> 0f
+    }
+    if (rot == 0f) return bmp
+    val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { postRotate(rot) }, true)
+    bmp.recycle(); return rotated
+}
+
+fun cropToAspectRatio(src: Bitmap, targetRatio: Float): Bitmap {
+    val srcRatio = src.width.toFloat() / src.height.toFloat()
+    val (cropW, cropH) = if (srcRatio > targetRatio) (src.height * targetRatio).roundToInt() to src.height else src.width to (src.width / targetRatio).roundToInt()
+    val x = ((src.width - cropW) / 2).coerceAtLeast(0); val y = ((src.height - cropH) / 2).coerceAtLeast(0)
+    val cropped = Bitmap.createBitmap(src, x, y, cropW.coerceAtMost(src.width - x), cropH.coerceAtMost(src.height - y))
+    if (cropped != src) src.recycle()
+    return cropped
+}
+
+fun buildCombinedMatrix(look: String, brightness: Float, contrast: Float, saturation: Float): FloatArray {
+    val base = when (look) {
+        "IPHONE" -> floatArrayOf(1.04f, 0f, 0f, 0f, 3f, 0f, 1.02f, 0f, 0f, 1f, 0f, 0f, 0.98f, 0f, -2f, 0f, 0f, 0f, 1f, 0f)
+        "GOLDEN" -> floatArrayOf(1.13f, 0f, 0f, 0f, 10f, 0f, 1.05f, 0f, 0f, 4f, 0f, 0f, 0.87f, 0f, -10f, 0f, 0f, 0f, 1f, 0f)
+        "ARCHIVE" -> floatArrayOf(1.06f, 0.04f, 0f, 0f, 8f, 0f, 1.02f, 0.02f, 0f, 6f, 0f, 0.04f, 0.91f, 0f, 10f, 0f, 0f, 0f, 1f, 0f)
+        "HARBOR" -> floatArrayOf(0.95f, 0f, 0f, 0f, -4f, 0f, 1.02f, 0f, 0f, 2f, 0f, 0f, 1.11f, 0f, 8f, 0f, 0f, 0f, 1f, 0f)
+        "MOODY" -> floatArrayOf(0.91f, 0f, 0f, 0f, -8f, 0f, 0.96f, 0f, 0f, -4f, 0f, 0f, 1.06f, 0f, 4f, 0f, 0f, 0f, 1f, 0f)
+        "B&W" -> floatArrayOf(0.33f, 0.59f, 0.11f, 0f, 0f, 0.33f, 0.59f, 0.11f, 0f, 0f, 0.33f, 0.59f, 0.11f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)
+        else -> floatArrayOf(1f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)
+    }
+    val m = AndroidColorMatrix(base)
+    if (look != "B&W") m.postConcat(AndroidColorMatrix().apply { setSaturation(saturation) })
+    val offset = (-128f * contrast + 128f) + brightness
+    m.postConcat(AndroidColorMatrix(floatArrayOf(contrast, 0f, 0f, 0f, offset, 0f, contrast, 0f, 0f, offset, 0f, 0f, contrast, 0f, offset, 0f, 0f, 0f, 1f, 0f)))
+    return m.array
+}
+
+fun renderFinalBitmap(source: Bitmap, matrixValues: FloatArray, addWhiteFrame: Boolean): Bitmap {
+    val border = if (addWhiteFrame) (source.width * 0.045f).roundToInt() else 0
+    val bottomExtra = if (addWhiteFrame) (source.width * 0.08f).roundToInt() else 0
+    val out = Bitmap.createBitmap(source.width + border * 2, source.height + border * 2 + bottomExtra, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(out)
+    if (addWhiteFrame) canvas.drawColor(AndroidColor.WHITE)
+    canvas.drawBitmap(source, border.toFloat(), border.toFloat(), Paint().apply {
+        colorFilter = ColorMatrixColorFilter(AndroidColorMatrix(matrixValues)); isFilterBitmap = true
+    })
+    return out
+}
+
+fun saveBitmapToGallery(context: Context, bitmap: Bitmap): Boolean {
+    val values = ContentValues().apply {
+        put(MediaStore.Images.Media.DISPLAY_NAME, "Framed_${System.currentTimeMillis()}.jpg")
+        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/FramedCamera")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+    return try {
+        resolver.openOutputStream(uri)?.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0); resolver.update(uri, values, null, null)
+        }
+        true
+    } catch (_: Exception) { false }
+}
+
+fun bitmapToBase64(bitmap: Bitmap, maxDim: Int, quality: Int): String {
+    val scale = minOf(maxDim.toFloat() / bitmap.width, maxDim.toFloat() / bitmap.height, 1f)
+    val scaled = Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).roundToInt(), (bitmap.height * scale).roundToInt(), true)
+    val baos = ByteArrayOutputStream()
+    scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+    scaled.recycle()
+    return Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+}
+
+fun normalizeAngleDelta(delta: Float): Float {
+    var d = delta; while (d > 180f) d -= 360f; while (d < -180f) d += 360f; return d
+}
+
+
