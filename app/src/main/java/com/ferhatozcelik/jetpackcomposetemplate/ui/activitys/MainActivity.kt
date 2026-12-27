@@ -4,71 +4,6 @@ import android.graphics.RuntimeShader
 import android.hardware.camera2.CaptureRequest
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
-
-private const val IPHONE_STYLE_AGSL = """
-    uniform shader composable;
-    uniform float contrast;
-    uniform float saturation;
-    uniform float warmth;
-    uniform float skyGuard;
-
-    half4 main(float2 fragCoord) {
-        half4 c = composable.eval(fragCoord);
-        half3 rgb = c.rgb;
-
-        // Anchored blacks + smooth highlight roll-off
-        rgb = clamp(rgb, 0.0, 1.0);
-        half lum = dot(rgb, half3(0.299, 0.587, 0.114));
-        half roll = mix(1.0, 0.78, smoothstep(0.65, 1.0, lum) * skyGuard);
-        rgb *= roll;
-
-        // Cobalt sky protection without crushing shadows
-        half isSky = smoothstep(0.55, 0.92, lum) * step(rgb.r - 0.03, rgb.b);
-        rgb.r = mix(rgb.r, rgb.r * 0.90, isSky * skyGuard);
-        rgb.b = mix(rgb.b, min(1.0, rgb.b * 1.05), isSky * skyGuard);
-
-        // Saturation & warmth
-        half3 gray = half3(lum);
-        rgb = mix(gray, rgb, saturation);
-        rgb = (rgb - 0.5) * contrast + 0.5;
-        rgb.r = clamp(rgb.r + warmth * 0.04, 0.0, 1.0);
-        rgb.b = clamp(rgb.b - warmth * 0.04, 0.0, 1.0);
-
-        return half4(clamp(rgb, 0.0, 1.0), c.a);
-    }
-"""
-
-@OptIn(ExperimentalCamera2Interop::class)
-fun ImageCapture.Builder.applyCleanIspInterop(): ImageCapture.Builder {
-    Camera2Interop.Extender(this)
-        .setCaptureRequestOption(
-            CaptureRequest.NOISE_REDUCTION_MODE,
-            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-        )
-        .setCaptureRequestOption(
-            CaptureRequest.EDGE_MODE,
-            CaptureRequest.EDGE_MODE_OFF
-        )
-    return this
-}
-
-fun buildIphonePreviewRenderEffect(style: String): RenderEffect? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
-    val (contrast, saturation, warmth, skyGuard) = when (style) {
-        "RICH" -> listOf(1.12f, 1.04f, -0.1f, 0.9f)
-        "VIBRANT" -> listOf(1.05f, 1.22f, 0.1f, 1.0f)
-        "WARM" -> listOf(1.04f, 1.08f, 0.65f, 0.85f)
-        else -> listOf(1.04f, 1.05f, 0.15f, 0.85f) // STANDARD
-    }
-    val shader = RuntimeShader(IPHONE_STYLE_AGSL).apply {
-        setFloatUniform("contrast", contrast)
-        setFloatUniform("saturation", saturation)
-        setFloatUniform("warmth", warmth)
-        setFloatUniform("skyGuard", skyGuard)
-    }
-    return RenderEffect.createRuntimeShaderEffect(shader, "composable")
-}
-
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ContentValues
@@ -145,6 +80,69 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.math.*
 
+private const val IPHONE_STYLE_AGSL = """
+    uniform shader composable;
+    uniform float contrast;
+    uniform float saturation;
+    uniform float warmth;
+    uniform float skyGuard;
+
+    half4 main(float2 fragCoord) {
+        half4 c = composable.eval(fragCoord);
+        half3 rgb = c.rgb;
+
+        // Anchored blacks + smooth highlight roll-off
+        rgb = clamp(rgb, 0.0, 1.0);
+        half lum = dot(rgb, half3(0.299, 0.587, 0.114));
+        half roll = mix(1.0, 0.78, smoothstep(0.65, 1.0, lum) * skyGuard);
+        rgb *= roll;
+
+        // Cobalt sky protection without crushing shadows
+        half isSky = smoothstep(0.55, 0.92, lum) * step(rgb.r - 0.03, rgb.b);
+        rgb.r = mix(rgb.r, rgb.r * 0.90, isSky * skyGuard);
+        rgb.b = mix(rgb.b, min(1.0, rgb.b * 1.05), isSky * skyGuard);
+
+        // Saturation & warmth
+        half3 gray = half3(lum);
+        rgb = mix(gray, rgb, saturation);
+        rgb = (rgb - 0.5) * contrast + 0.5;
+        rgb.r = clamp(rgb.r + warmth * 0.04, 0.0, 1.0);
+        rgb.b = clamp(rgb.b - warmth * 0.04, 0.0, 1.0);
+
+        return half4(clamp(rgb, 0.0, 1.0), c.a);
+    }
+"""
+
+@OptIn(ExperimentalCamera2Interop::class)
+fun ImageCapture.Builder.applyCleanIspInterop(): ImageCapture.Builder {
+    Camera2Interop.Extender(this)
+        .setCaptureRequestOption(
+            CaptureRequest.NOISE_REDUCTION_MODE,
+            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+        )
+        .setCaptureRequestOption(
+            CaptureRequest.EDGE_MODE,
+            CaptureRequest.EDGE_MODE_OFF
+        )
+    return this
+}
+
+fun buildIphonePreviewRenderEffect(style: String): RenderEffect? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+    val (contrast, saturation, warmth, skyGuard) = when (style) {
+        "RICH" -> listOf(1.12f, 1.04f, -0.1f, 0.9f)
+        "VIBRANT" -> listOf(1.05f, 1.22f, 0.1f, 1.0f)
+        "WARM" -> listOf(1.04f, 1.08f, 0.65f, 0.85f)
+        else -> listOf(1.04f, 1.05f, 0.15f, 0.85f) // STANDARD
+    }
+    val shader = RuntimeShader(IPHONE_STYLE_AGSL).apply {
+        setFloatUniform("contrast", contrast)
+        setFloatUniform("saturation", saturation)
+        setFloatUniform("warmth", warmth)
+        setFloatUniform("skyGuard", skyGuard)
+    }
+    return RenderEffect.createRuntimeShaderEffect(shader, "composable")
+}
 val IosYellow = Color(0xFFFFD60A)
 val IosRed = Color(0xFFFF3B30)
 
