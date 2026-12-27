@@ -214,6 +214,8 @@ fun IosDirectCameraScreen(
 
     val modes = listOf("VIDEO", "PHOTO", "PORTRAIT", "NIGHT", "SQUARE")
     var selectedMode by remember { mutableStateOf("PHOTO") }
+    var photoStyle by remember { mutableStateOf("STANDARD") }
+    var apertureF by remember { mutableFloatStateOf(2.8f) }
 
     val imageCapture = remember {
         val binned12Mp = ResolutionStrategy(
@@ -221,10 +223,11 @@ fun IosDirectCameraScreen(
             ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
         )
         ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setJpegQuality(96)
-            .setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(binned12Mp).build())
-            .build()
+        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+        .setJpegQuality(96)
+        .setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(binned12Mp).build())
+        .applyCleanIspInterop()
+        .build()
     }
 
     val videoCapture = remember {
@@ -460,7 +463,14 @@ fun IosDirectCameraScreen(
                             implementationMode = PreviewView.ImplementationMode.PERFORMANCE
                             scaleType = PreviewView.ScaleType.FILL_CENTER
                         }.also { previewViewRef = it }
-                    }
+                    },
+                    update = { previewView ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && selectedMode != "VIDEO") {
+            previewView.setRenderEffect(buildIphonePreviewRenderEffect(photoStyle))
+        } else {
+            previewView.setRenderEffect(null)
+        }
+    },
                 )
 
                 poseBitmap?.let { bmp ->
