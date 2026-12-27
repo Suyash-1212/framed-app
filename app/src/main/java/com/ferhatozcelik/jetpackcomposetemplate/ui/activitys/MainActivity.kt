@@ -37,7 +37,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.*
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -66,8 +66,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
 import kotlinx.coroutines.*
 import java.io.File
+import java.nio.FloatBuffer
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.math.*
@@ -142,7 +145,6 @@ fun IosDirectCameraScreen(
     val modes = listOf("VIDEO", "PHOTO", "PORTRAIT", "NIGHT", "SQUARE")
     var selectedMode by remember { mutableStateOf("PHOTO") }
 
-    // Clean, fast 12MP pixel-binned capture (prevents tearing & reduces shutter lag)
     val imageCapture = remember {
         val binned12Mp = ResolutionStrategy(
             android.util.Size(4000, 3000),
@@ -168,13 +170,11 @@ fun IosDirectCameraScreen(
     var useFrontCamera by remember { mutableStateOf(false) }
     var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_AUTO) }
 
-    // Smooth Zoom State
     val animatedZoom = remember { Animatable(1f) }
     var maxHardwareZoom by remember { mutableFloatStateOf(5f) }
     var showZoomDial by remember { mutableStateOf(false) }
     var zoomAnimJob by remember { mutableStateOf<Job?>(null) }
 
-    // Focus Lock (AE/AF LOCK) + Exposure
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     var focusNorm by remember { mutableStateOf(Offset(0.5f, 0.42f)) }
     var isAeAfLocked by remember { mutableStateOf(false) }
@@ -185,12 +185,10 @@ fun IosDirectCameraScreen(
     var isProcessingBg by remember { mutableStateOf(false) }
     var lastSavedThumb by remember { mutableStateOf<Bitmap?>(null) }
 
-    // Sensors (Yaw, Pitch, Roll)
     var currentYaw by remember { mutableFloatStateOf(0f) }
     var currentPitch by remember { mutableFloatStateOf(0f) }
     var currentRoll by remember { mutableFloatStateOf(0f) }
 
-    // Pose Overlay
     var poseBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var poseAlpha by remember { mutableFloatStateOf(0.4f) }
     var poseScale by remember { mutableFloatStateOf(1f) }
@@ -198,18 +196,19 @@ fun IosDirectCameraScreen(
     var poseOffset by remember { mutableStateOf(Offset.Zero) }
     var poseLocked by remember { mutableStateOf(false) }
 
-    // Restored Aimbot States
-    var aimbotPhase by remember { mutableStateOf("IDLE") } // IDLE, COUNTDOWN, GUIDING, LOCKED
+    var aimbotPhase by remember { mutableStateOf("IDLE") }
     var countdownNumber by remember { mutableIntStateOf(3) }
     var aimbotResult by remember { mutableStateOf<AimbotResult?>(null) }
     var anchorYaw by remember { mutableFloatStateOf(0f) }
     var anchorPitch by remember { mutableFloatStateOf(0f) }
 
+    val zoomCurve = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
+
     fun smoothZoomTo(target: Float) {
         val clamped = target.coerceIn(1f, maxHardwareZoom)
         zoomAnimJob?.cancel()
         zoomAnimJob = scope.launch {
-            animatedZoom.animateTo(clamped, tween(240, easing = FastOutSlowInEasing)) {
+            animatedZoom.animateTo(clamped, tween(durationMillis = 420, easing = zoomCurve)) {
                 camera?.cameraControl?.setZoomRatio(value)
             }
         }
@@ -319,7 +318,6 @@ fun IosDirectCameraScreen(
                     exposureFloat = reset.toFloat()
                     camera?.cameraControl?.setExposureCompensationIndex(reset)
                 }
-                // Restored Aimbot Button (disabled in Video mode)
                 if (selectedMode != "VIDEO") {
                     IosTopIcon(when (aimbotPhase) { "IDLE" -> "✨ Aim"; "LOCKED" -> "↻ Aim"; else -> "✕ Aim" }, aimbotPhase != "IDLE") {
                         if (aimbotPhase != "IDLE") {
@@ -347,10 +345,10 @@ fun IosDirectCameraScreen(
             }
         }
 
-        // 2. Main Viewfinder (Zoom pills live inside here so they never overlap the mode bar!)
+        // 2. Viewfinder Area (clamped inside weight(1f) so 9:16 Video never collides with controls below)
         Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             Box(
-                modifier = Modifier.fillMaxWidth().aspectRatio(aspectRatioValue).clipToBounds()
+                modifier = Modifier.fillMaxSize().clipToBounds()
                     .pointerInput(poseBitmap, poseLocked, camera) {
                         if (poseBitmap != null && !poseLocked) return@pointerInput
                         detectTapGestures(
@@ -414,7 +412,6 @@ fun IosDirectCameraScreen(
                     val cx = size.width / 2; val cy = size.height / 2; val rad = Math.toRadians((-currentRoll).toDouble())
                     drawLine(levelColor, Offset(cx - (45f * cos(rad)).toFloat(), cy - (45f * sin(rad)).toFloat()), Offset(cx + (45f * cos(rad)).toFloat(), cy + (45f * sin(rad)).toFloat()), 2.5f)
 
-                    // Aimbot Target Box
                     if (aimbotPhase == "GUIDING" && liveBoxCenter != null && aimbotResult != null) {
                         val bw = (aimbotResult!!.boxW * size.width).coerceIn(size.width * 0.28f, size.width * 0.65f)
                         val bh = (aimbotResult!!.boxH * size.height).coerceIn(size.height * 0.28f, size.height * 0.65f)
@@ -423,7 +420,6 @@ fun IosDirectCameraScreen(
                         drawRoundRect(IosYellow, Offset(left, top), Size(bw, bh), CornerRadius(22f, 22f), style = Stroke(5f))
                     }
 
-                    // Focus Square + Brightness Sun Track
                     focusPoint?.let { tap ->
                         val bSize = if (isAeAfLocked) 82f else 72f
                         drawRect(IosYellow, Offset(tap.x - bSize / 2, tap.y - bSize / 2), Size(bSize, bSize), style = Stroke(if (isAeAfLocked) 4f else 2.5f))
@@ -445,7 +441,7 @@ fun IosDirectCameraScreen(
                     }
                 } else if (selectedMode == "PORTRAIT") {
                     Box(modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp).background(IosYellow, RoundedCornerShape(4.dp)).padding(horizontal = 8.dp, vertical = 2.dp)) {
-                        Text("TAP SUBJECT TO FOCUS", color = Color.Black, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Text("PORTRAIT SEGMENTATION", color = Color.Black, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     }
                 }
 
@@ -465,52 +461,52 @@ fun IosDirectCameraScreen(
                         Text(msg, color = if (aimbotPhase == "LOCKED") Color(0xFF34C759) else IosYellow, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
+            }
+        }
 
-                // Zoom Controls safely padded inside the viewfinder (fixes Video mode overlap!)
-                if (!useFrontCamera) {
-                    Column(
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (selectedMode == "VIDEO") 22.dp else 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+        // 3. Dedicated Zoom Slot (outside viewfinder so Video mode never overlaps Mode Carousel)
+        if (!useFrontCamera) {
+            Column(
+                modifier = Modifier.fillMaxWidth().background(Color.Black).padding(top = 6.dp, bottom = 2.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (showZoomDial) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth(0.84f).height(58.dp)
+                            .clip(RoundedCornerShape(topStart = 80.dp, topEnd = 80.dp, bottomStart = 18.dp, bottomEnd = 18.dp))
+                            .background(Color(0xFF1C1C1E))
+                            .pointerInput(maxHardwareZoom) {
+                                detectHorizontalDragGestures(onDragEnd = { scope.launch { delay(1200); showZoomDial = false } }) { _, drag ->
+                                    setInstantZoom(animatedZoom.value + (-drag / 180f) * (maxHardwareZoom - 1f) * 0.55f)
+                                }
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
-                        if (showZoomDial) {
-                            Box(
-                                modifier = Modifier.fillMaxWidth(0.84f).height(66.dp)
-                                    .clip(RoundedCornerShape(topStart = 80.dp, topEnd = 80.dp, bottomStart = 18.dp, bottomEnd = 18.dp))
-                                    .background(Color.Black.copy(alpha = 0.58f))
-                                    .pointerInput(maxHardwareZoom) {
-                                        detectHorizontalDragGestures(onDragEnd = { scope.launch { delay(1200); showZoomDial = false } }) { _, drag ->
-                                            setInstantZoom(animatedZoom.value + (-drag / 180f) * (maxHardwareZoom - 1f) * 0.55f)
-                                        }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Canvas(modifier = Modifier.fillMaxSize()) {
-                                    val centerX = size.width / 2f
-                                    for (i in -14..14) {
-                                        val x = centerX + i * (size.width / 28f)
-                                        val curveY = 24f + (i * i) * 0.14f
-                                        drawLine(if (i == 0) IosYellow else Color.White.copy(alpha = if (i % 5 == 0) 0.85f else 0.4f), Offset(x, curveY), Offset(x, curveY + if (i % 5 == 0) 16f else 9f), if (i == 0) 3.5f else 2f)
-                                    }
-                                }
-                                Text(String.format("%.1fx", animatedZoom.value), color = IosYellow, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp))
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val centerX = size.width / 2f
+                            for (i in -14..14) {
+                                val x = centerX + i * (size.width / 28f)
+                                val curveY = 22f + (i * i) * 0.12f
+                                drawLine(if (i == 0) IosYellow else Color.White.copy(alpha = if (i % 5 == 0) 0.85f else 0.4f), Offset(x, curveY), Offset(x, curveY + if (i % 5 == 0) 14f else 8f), if (i == 0) 3.5f else 2f)
                             }
-                            Spacer(Modifier.height(6.dp))
                         }
-                        Row(
-                            modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(22.dp))
-                                .pointerInput(maxHardwareZoom) {
-                                    detectHorizontalDragGestures(onDragStart = { showZoomDial = true }, onDragEnd = { scope.launch { delay(1200); showZoomDial = false } }) { _, drag ->
-                                        setInstantZoom(animatedZoom.value + (-drag / 180f) * (maxHardwareZoom - 1f) * 0.55f)
-                                    }
-                                }.padding(horizontal = 6.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            listOf(1f, 2f, 3f, 5f).filter { it <= maxHardwareZoom + 0.1f }.forEach { z ->
-                                val sel = abs(animatedZoom.value - z) < 0.25f
-                                Box(modifier = Modifier.size(if (sel) 34.dp else 26.dp).clip(CircleShape).background(if (sel) Color.Black.copy(alpha = 0.72f) else Color.Transparent).clickable { smoothZoomTo(z) }, contentAlignment = Alignment.Center) {
-                                    Text(if (sel) String.format("%.1fx", animatedZoom.value).replace(".0x", "x") else "${z.toInt()}", color = if (sel) IosYellow else Color.White, fontSize = if (sel) 11.sp else 10.sp, fontWeight = FontWeight.Bold)
-                                }
+                        Text(String.format("%.1fx", animatedZoom.value), color = IosYellow, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.TopCenter).padding(top = 3.dp))
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+                Row(
+                    modifier = Modifier.background(Color(0xFF1C1C1E), RoundedCornerShape(22.dp))
+                        .pointerInput(maxHardwareZoom) {
+                            detectHorizontalDragGestures(onDragStart = { showZoomDial = true }, onDragEnd = { scope.launch { delay(1200); showZoomDial = false } }) { _, drag ->
+                                setInstantZoom(animatedZoom.value + (-drag / 180f) * (maxHardwareZoom - 1f) * 0.55f)
                             }
+                        }.padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf(1f, 2f, 3f, 5f).filter { it <= maxHardwareZoom + 0.1f }.forEach { z ->
+                        val sel = abs(animatedZoom.value - z) < 0.25f
+                        Box(modifier = Modifier.size(if (sel) 34.dp else 26.dp).clip(CircleShape).background(if (sel) Color.Black.copy(alpha = 0.72f) else Color.Transparent).clickable { smoothZoomTo(z) }, contentAlignment = Alignment.Center) {
+                            Text(if (sel) String.format("%.1fx", animatedZoom.value).replace(".0x", "x") else "${z.toInt()}", color = if (sel) IosYellow else Color.White, fontSize = if (sel) 11.sp else 10.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -524,7 +520,7 @@ fun IosDirectCameraScreen(
             }
         }
 
-        // 3. Separated Mode Carousel (dedicated solid black strip)
+        // 4. Mode Carousel
         Box(modifier = Modifier.fillMaxWidth().background(Color.Black).padding(vertical = 10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 24.dp),
@@ -539,7 +535,7 @@ fun IosDirectCameraScreen(
             }
         }
 
-        // 4. Bottom Shutter Row
+        // 5. Bottom Shutter Row
         Row(
             modifier = Modifier.fillMaxWidth().padding(bottom = 34.dp, top = 4.dp, start = 30.dp, end = 30.dp),
             horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
@@ -573,7 +569,6 @@ fun IosDirectCameraScreen(
                                 }
                             }
                         } else {
-                            // Fast, clean single-frame capture (zero ghosting/tearing!)
                             val modeNow = selectedMode
                             val focusTarget = focusNorm
                             scope.launch {
@@ -584,7 +579,7 @@ fun IosDirectCameraScreen(
                                 if (raw != null) {
                                     val finished = withContext(Dispatchers.Default) {
                                         val clean = processFastIphonePipeline(raw, isNight = modeNow == "NIGHT")
-                                        if (modeNow == "PORTRAIT") applySmartPortraitBokeh(clean, focusTarget) else clean
+                                        if (modeNow == "PORTRAIT") applyMlKitPortraitBokeh(clean, focusTarget) else clean
                                     }
                                     withContext(Dispatchers.IO) { saveBitmapToGallery(context, finished) }
                                     lastSavedThumb = finished
@@ -638,10 +633,6 @@ fun IosTopIcon(text: String, active: Boolean, onClick: () -> Unit) {
     }
 }
 
-// =========================================================================
-// FAST ON-DEVICE PROCESSING, AIMBOT & FOCUS-ANCHORED PORTRAIT BOKEH
-// =========================================================================
-
 suspend fun captureSingleFrame(context: Context, imageCapture: ImageCapture, aspectRatio: Float): Bitmap? {
     val file = File(context.cacheDir, "cap_${System.currentTimeMillis()}.jpg")
     val saved = suspendCancellableCoroutine<Boolean> { cont ->
@@ -655,7 +646,6 @@ suspend fun captureSingleFrame(context: Context, imageCapture: ImageCapture, asp
     return withContext(Dispatchers.IO) { val raw = decodeOrientedBitmap(file); file.delete(); raw?.let { cropToAspectRatio(it, aspectRatio) } }
 }
 
-// Fast, clean iPhone-inspired tone curve (anchored blacks + sky highlight protection + gentle sharpening)
 fun processFastIphonePipeline(src: Bitmap, isNight: Boolean): Bitmap {
     val w = src.width; val h = src.height
     val pixels = IntArray(w * h); val out = IntArray(w * h)
@@ -664,9 +654,12 @@ fun processFastIphonePipeline(src: Bitmap, isNight: Boolean): Bitmap {
     val shadowLift = if (isNight) 22f else 10f
     val lut = IntArray(256) { i ->
         val x = i / 255f
-        // Anchored blacks: zero lift at x=0, gentle mid-shadow lift, smooth highlight roll-off above 0.70
         val lifted = (x + (shadowLift / 255f) * (4f * x * (1f - x).pow(2.4f))).coerceIn(0f, 1f)
-        val skySafe = if (lifted > 0.70f) 0.70f + (lifted - 0.70f) * 0.72f else lifted
+        val skySafe = when {
+            lifted > 0.82f -> 0.76f + (lifted - 0.82f) * 0.25f
+            lifted > 0.62f -> 0.62f + (lifted - 0.62f) * 0.70f
+            else -> lifted
+        }
         val sCurve = skySafe * skySafe * (3f - 2f * skySafe)
         ((skySafe * 0.78f + sCurve * 0.22f) * 255f).roundToInt().coerceIn(0, 255)
     }
@@ -678,7 +671,6 @@ fun processFastIphonePipeline(src: Bitmap, isNight: Boolean): Bitmap {
         var b = lut[c and 0xFF]
         val lum = (r + g + b) / 3
         if (lum > 135 && b >= r + 5 && b >= g - 4) {
-            // Subtle cobalt sky protection
             r = (r * 0.90f).roundToInt().coerceIn(0, 255)
             g = (g * 0.95f).roundToInt().coerceIn(0, 255)
             b = (b * 1.04f).roundToInt().coerceIn(0, 255)
@@ -687,15 +679,19 @@ fun processFastIphonePipeline(src: Bitmap, isNight: Boolean): Bitmap {
     }
     System.arraycopy(pixels, 0, out, 0, pixels.size)
 
-    // Light edge-preserving sharpness (skips flat/noisy shadow areas)
     val sharpAmt = if (isNight) 0.25f else 0.42f
     val noiseGate = if (isNight) 14 else 9
     for (y in 1 until h - 1) {
         val row = y * w
         for (x in 1 until w - 1) {
             val idx = row + x
-            val c = pixels[idx]; val t = pixels[idx - w]; val b = pixels[idx + w]; val l = pixels[idx - 1]; val r = pixels[idx + 1]
+            val c = pixels[idx]
             val cr = (c shr 16) and 0xFF; val cg = (c shr 8) and 0xFF; val cb = c and 0xFF
+            if ((cr + cg + cb) / 3 > 225) {
+                out[idx] = c
+                continue
+            }
+            val t = pixels[idx - w]; val b = pixels[idx + w]; val l = pixels[idx - 1]; val r = pixels[idx + 1]
             val avgR = (((t shr 16) and 0xFF) + ((b shr 16) and 0xFF) + ((l shr 16) and 0xFF) + ((r shr 16) and 0xFF)) shr 2
             val avgG = (((t shr 8) and 0xFF) + ((b shr 8) and 0xFF) + ((l shr 8) and 0xFF) + ((r shr 8) and 0xFF)) shr 2
             val avgB = ((t and 0xFF) + (b and 0xFF) + (l and 0xFF) + (r and 0xFF)) shr 2
@@ -709,31 +705,85 @@ fun processFastIphonePipeline(src: Bitmap, isNight: Boolean): Bitmap {
     return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setPixels(out, 0, w, 0, 0, w, h) }
 }
 
-// Focus-anchored Portrait Bokeh (keeps subject sharp wherever you tapped to focus)
-fun applySmartPortraitBokeh(src: Bitmap, focusNorm: Offset): Bitmap {
+suspend fun applyMlKitPortraitBokeh(src: Bitmap, focusNorm: Offset): Bitmap {
+    val maskBitmap = runSubjectMask(src)
     val w = src.width; val h = src.height
-    val tiny = Bitmap.createScaledBitmap(src, (w / 10).coerceAtLeast(24), (h / 10).coerceAtLeast(24), true)
-    val blurred = Bitmap.createScaledBitmap(tiny, w, h, true); tiny.recycle()
+    val pass1 = Bitmap.createScaledBitmap(src, (w / 6).coerceAtLeast(32), (h / 6).coerceAtLeast(32), true)
+    val blurred = Bitmap.createScaledBitmap(pass1, w, h, true)
+    pass1.recycle()
 
-    val sharp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    val sc = AndroidCanvas(sharp)
+    val fgMask = if (maskBitmap != null) {
+        val scaledMask = Bitmap.createScaledBitmap(maskBitmap, w, h, true)
+        if (scaledMask != maskBitmap) maskBitmap.recycle()
+        scaledMask
+    } else {
+        createRadialFallbackMask(w, h, focusNorm)
+    }
+
+    val sharpMasked = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val sc = AndroidCanvas(sharpMasked)
     sc.drawBitmap(src, 0f, 0f, null)
-
-    val cx = focusNorm.x * w
-    val cy = focusNorm.y * h
-    val radius = minOf(w, h) * 0.62f
-    sc.drawRect(0f, 0f, w.toFloat(), h.toFloat(), Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    sc.drawBitmap(fgMask, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-        shader = RadialGradient(cx, cy, radius, intArrayOf(AndroidColor.BLACK, AndroidColor.BLACK, AndroidColor.TRANSPARENT), floatArrayOf(0f, 0.56f, 1f), Shader.TileMode.CLAMP)
     })
 
     val out = blurred.copy(Bitmap.Config.ARGB_8888, true)
-    AndroidCanvas(out).drawBitmap(sharp, 0f, 0f, null)
-    blurred.recycle(); sharp.recycle()
+    AndroidCanvas(out).drawBitmap(sharpMasked, 0f, 0f, null)
+    blurred.recycle(); fgMask.recycle(); sharpMasked.recycle()
     return out
 }
 
-// Fast local Aimbot subject detector
+suspend fun runSubjectMask(src: Bitmap): Bitmap? = suspendCancellableCoroutine { cont ->
+    val options = SubjectSegmenterOptions.Builder()
+        .enableForegroundConfidenceMask()
+        .build()
+    val segmenter = SubjectSegmentation.getClient(options)
+    val image = com.google.mlkit.vision.common.InputImage.fromBitmap(src, 0)
+
+    segmenter.process(image)
+        .addOnSuccessListener { result ->
+            val buffer: FloatBuffer? = result.foregroundConfidenceMask
+            val mw = result.maskWidth
+            val mh = result.maskHeight
+            if (buffer == null || mw <= 0 || mh <= 0) {
+                segmenter.close()
+                if (cont.isActive) cont.resume(null)
+                return@addOnSuccessListener
+            }
+            val mask = Bitmap.createBitmap(mw, mh, Bitmap.Config.ALPHA_8)
+            val pixels = ByteArray(mw * mh)
+            buffer.rewind()
+            for (i in pixels.indices) {
+                val conf = buffer.get().coerceIn(0f, 1f)
+                pixels[i] = (conf * 255f).roundToInt().toByte()
+            }
+            mask.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(pixels))
+            segmenter.close()
+            if (cont.isActive) cont.resume(mask)
+        }
+        .addOnFailureListener {
+            segmenter.close()
+            if (cont.isActive) cont.resume(null)
+        }
+}
+
+fun createRadialFallbackMask(w: Int, h: Int, focusNorm: Offset): Bitmap {
+    val mask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val cx = focusNorm.x * w
+    val cy = focusNorm.y * h
+    val outerRadius = minOf(w, h) * 0.68f
+    val innerStop = (minOf(w, h) * 0.22f / outerRadius).coerceIn(0.05f, 0.5f)
+    AndroidCanvas(mask).drawRect(0f, 0f, w.toFloat(), h.toFloat(), Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = RadialGradient(
+            cx, cy, outerRadius,
+            intArrayOf(AndroidColor.WHITE, AndroidColor.argb(180, 255, 255, 255), AndroidColor.TRANSPARENT),
+            floatArrayOf(innerStop, 0.65f, 1f),
+            Shader.TileMode.CLAMP
+        )
+    })
+    return mask
+}
+
 fun detectAimbotSubject(bitmap: Bitmap): AimbotResult {
     val small = Bitmap.createScaledBitmap(bitmap, 48, 64, true)
     val w = small.width; val h = small.height; val px = IntArray(w * h); small.getPixels(px, 0, w, 0, 0, w, h)
