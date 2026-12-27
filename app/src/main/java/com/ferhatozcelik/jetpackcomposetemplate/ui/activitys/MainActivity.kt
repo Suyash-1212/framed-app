@@ -743,17 +743,18 @@ suspend fun runSubjectMask(src: Bitmap): Bitmap? = suspendCancellableCoroutine {
     segmenter.process(image)
         .addOnSuccessListener { result ->
             val buffer: FloatBuffer? = result.foregroundConfidenceMask
-            val mw = result.maskWidth
-            val mh = result.maskHeight
-            if (buffer == null || mw <= 0 || mh <= 0) {
+            val mw = src.width
+            val mh = src.height
+            val expectedCount = mw * mh
+            if (buffer == null || mw <= 0 || mh <= 0 || buffer.remaining() < expectedCount) {
                 segmenter.close()
                 if (cont.isActive) cont.resume(null)
                 return@addOnSuccessListener
             }
             val mask = Bitmap.createBitmap(mw, mh, Bitmap.Config.ALPHA_8)
-            val pixels = ByteArray(mw * mh)
+            val pixels = ByteArray(expectedCount)
             buffer.rewind()
-            for (i in pixels.indices) {
+            for (i in 0 until expectedCount) {
                 val conf = buffer.get().coerceIn(0f, 1f)
                 pixels[i] = (conf * 255f).roundToInt().toByte()
             }
@@ -766,7 +767,6 @@ suspend fun runSubjectMask(src: Bitmap): Bitmap? = suspendCancellableCoroutine {
             if (cont.isActive) cont.resume(null)
         }
 }
-
 fun createRadialFallbackMask(w: Int, h: Int, focusNorm: Offset): Bitmap {
     val mask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val cx = focusNorm.x * w
